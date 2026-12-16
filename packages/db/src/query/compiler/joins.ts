@@ -24,14 +24,23 @@ import {
 } from '../../indexes/index-runtime.js'
 import { validateJoinConditions } from '../join-conditions.js'
 import {
+  collectCollectionSources,
   collectPropRefs,
+  followRef,
   getFromSources,
   getPropRefSourceAlias,
+  getWhereExpression,
   requireCollectionSource,
 } from '../ir.js'
 import { SubsetDemandController } from '../live/subset-demand-controller.js'
+import { hasVirtualPropPath } from '../../virtual-props.js'
 import { unwrapValue } from './select.js'
-import { compileExpression } from './evaluators.js'
+import {
+  compileExpression,
+  compileSingleRowExpression,
+  toBooleanPredicate,
+} from './evaluators.js'
+import { normalizeExpressionPaths } from './expressions.js'
 import { getLazyLoadTargets } from './lazy-targets.js'
 import { queriesMatchForCaching } from './query-equivalence.js'
 import {
@@ -51,6 +60,7 @@ import type {
 } from './index.js'
 import type {
   BasicExpression,
+  CollectionRef,
   CollectionSourceRef,
   From,
   JoinClause,
@@ -168,12 +178,95 @@ export function registerLazyDemandPlan(
 
 const EMPTY_JOIN_MATCHES: Array<[JoinInputValue, number]> = []
 
+function resolveDirectCollectionFrom(
+  from: From,
+  sourceWhereClauses: Map<string, BasicExpression<boolean>>,
+):
+  | {
+      collectionRef: CollectionRef
+      whereExpressions: Array<BasicExpression<boolean>>
+    }
+  | undefined {
+  if (from.type === `collectionRef`) {
+    const sourceWhere = sourceWhereClauses.get(from.sourceId)
+    return {
+      collectionRef: from,
+      whereExpressions: sourceWhere ? [sourceWhere] : [],
+    }
+  }
+  if (from.type !== `queryRef`) return undefined
+  const sub = from.query
+  if (
+    sub.from.type !== `collectionRef` ||
+    sub.from.alias !== from.alias ||
+    (sub.join?.length ?? 0) > 0 ||
+    sub.select !== undefined ||
+    sub.fnSelect !== undefined ||
+    (sub.fnWhere?.length ?? 0) > 0 ||
+    (sub.groupBy?.length ?? 0) > 0 ||
+    (sub.having?.length ?? 0) > 0 ||
+    (sub.fnHaving?.length ?? 0) > 0 ||
+    (sub.orderBy?.length ?? 0) > 0 ||
+    sub.limit !== undefined ||
+    sub.offset !== undefined ||
+    sub.distinct === true ||
+    sub.singleResult === true
+  ) {
+    return undefined
+  }
+  const whereExpressions: Array<BasicExpression<boolean>> = []
+  if (sub.where) {
+    for (const clause of sub.where) {
+      whereExpressions.push(getWhereExpression(clause))
+    }
+  }
+  const sourceWhere = sourceWhereClauses.get(sub.from.sourceId)
+  if (sourceWhere && whereExpressions.length === 0) {
+    whereExpressions.push(sourceWhere)
+  }
+  return {
+    collectionRef: sub.from,
+    whereExpressions,
+  }
+}
+
+type RowFilter = {
+  matches: (row: Record<string, unknown>) => boolean
+  needsVirtualProps: boolean
+}
+
+function compileRowFilter(
+  whereExpressions: Array<BasicExpression<boolean>>,
+  alias: string,
+): RowFilter | undefined {
+  if (whereExpressions.length === 0) return undefined
+  const normalized = whereExpressions.map((expr) =>
+    normalizeExpressionPaths(expr, alias),
+  )
+  const needsVirtualProps = normalized.some((expr) =>
+    collectPropRefs(expr).some((ref) => hasVirtualPropPath(ref.path)),
+  )
+  if (normalized.length === 1) {
+    const compiled = compileSingleRowExpression(normalized[0]!)
+    return {
+      matches: (row) => toBooleanPredicate(compiled(row)),
+      needsVirtualProps,
+    }
+  }
+  const compiled = normalized.map((expr) => compileSingleRowExpression(expr))
+  return {
+    matches: (row) => compiled.every((fn) => toBooleanPredicate(fn(row))),
+    needsVirtualProps,
+  }
+}
+
 function createCollectionIndexBacking(
   collection: Collection,
   alias: string,
   fieldPath: Array<string>,
   compiledExpr: (row: NamespacedRow) => unknown,
   valueIdentity: ValueIdentity,
+  rowFilter?: RowFilter,
 ): JoinSideBacking<string, JoinInputValue> | undefined {
   if (collection.config.syncMode === `on-demand`) return undefined
   const indexes = collection.indexes
@@ -229,12 +322,34 @@ function createCollectionIndexBacking(
   return {
     count(joinKey, sampleValue) {
       const { bucket, removed } = readBucket(joinKey, sampleValue)
-      if (!removed) return bucket ? bucket.size : 0
+      if (!removed) {
+        if (!bucket || bucket.size === 0) return 0
+        if (!rowFilter) return bucket.size
+        let total = 0
+        for (const pk of bucket.keys()) {
+          const row = rowFilter.needsVirtualProps
+            ? collection._state.getWithVirtualProps(pk)
+            : collection._state.get(pk)
+          if (row !== undefined && rowFilter.matches(row)) {
+            total++
+          }
+        }
+        return total
+      }
       let total = 0
-      for (const [, row] of collection._state.entries()) {
+      for (const [pk, row] of collection._state.entries()) {
         const val = compiledExpr({ [alias]: row })
         if (val != null && valueIdentity.serializeEquality(val) === joinKey) {
-          total++
+          if (!rowFilter) {
+            total++
+          } else {
+            const candidate = rowFilter.needsVirtualProps
+              ? collection._state.getWithVirtualProps(pk)
+              : row
+            if (candidate !== undefined && rowFilter.matches(candidate)) {
+              total++
+            }
+          }
         }
       }
       return total
@@ -245,9 +360,22 @@ function createCollectionIndexBacking(
         if (!bucket || bucket.size === 0) return EMPTY_JOIN_MATCHES
         const result: Array<[JoinInputValue, number]> = []
         for (const pk of bucket.keys()) {
-          const row = collection._state.getWithVirtualProps(pk)
-          if (row !== undefined) {
-            result.push([[pk, { [alias]: row }, rawValue], 1])
+          if (!rowFilter) {
+            const row = collection._state.getWithVirtualProps(pk)
+            if (row !== undefined) {
+              result.push([[pk, { [alias]: row }, rawValue], 1])
+            }
+          } else if (rowFilter.needsVirtualProps) {
+            const row = collection._state.getWithVirtualProps(pk)
+            if (row !== undefined && rowFilter.matches(row)) {
+              result.push([[pk, { [alias]: row }, rawValue], 1])
+            }
+          } else {
+            const raw = collection._state.get(pk)
+            if (raw !== undefined && rowFilter.matches(raw)) {
+              const row = collection._state.enrichWithVirtualProps(raw, pk)
+              result.push([[pk, { [alias]: row }, rawValue], 1])
+            }
           }
         }
         return result
@@ -257,8 +385,18 @@ function createCollectionIndexBacking(
       for (const [pk, row] of collection._state.entries()) {
         const val = compiledExpr({ [alias]: row })
         if (val != null && valueIdentity.serializeEquality(val) === joinKey) {
-          const enriched = collection._state.getWithVirtualProps(pk)
-          if (enriched !== undefined) {
+          if (!rowFilter) {
+            const enriched = collection._state.getWithVirtualProps(pk)
+            if (enriched !== undefined) {
+              result.push([[pk, { [alias]: enriched }, rawValue], 1])
+            }
+          } else if (rowFilter.needsVirtualProps) {
+            const enriched = collection._state.getWithVirtualProps(pk)
+            if (enriched !== undefined && rowFilter.matches(enriched)) {
+              result.push([[pk, { [alias]: enriched }, rawValue], 1])
+            }
+          } else if (rowFilter.matches(row)) {
+            const enriched = collection._state.enrichWithVirtualProps(row, pk)
             result.push([[pk, { [alias]: enriched }, rawValue], 1])
           }
         }
@@ -298,6 +436,37 @@ export function processJoins(
 ): NamespacedAndKeyedStream {
   const localBindings = new Set(
     getFromSources(localFrom).map((source) => source.bindingId),
+  )
+  const hasWindowLimit =
+    rawQuery.limit !== undefined || !!rawQuery.singleResult
+  const firstOrderByExpr = rawQuery.orderBy?.[0]?.expression
+  const firstOrderByRef =
+    hasWindowLimit && firstOrderByExpr?.type === `ref`
+      ? firstOrderByExpr
+      : undefined
+  const mainCollectionForOrder = collections[mainCollectionId]
+  const orderedRefResult =
+    firstOrderByRef && mainCollectionForOrder
+      ? followRef(rawQuery, firstOrderByRef, mainCollectionForOrder)
+      : undefined
+  const orderedSourceId =
+    orderedRefResult && firstOrderByRef
+      ? (orderedRefResult.sourceId ??
+        collectCollectionSources(rawQuery).find(
+          (source) =>
+            source.alias ===
+              (firstOrderByRef.path.length > 1
+                ? String(firstOrderByRef.path[0])
+                : rawQuery.from.type !== `unionFrom` &&
+                    rawQuery.from.type !== `unionAll`
+                  ? rawQuery.from.alias
+                  : undefined) &&
+            source.collection === orderedRefResult.collection,
+        )?.sourceId)
+      : undefined
+  const hasLaterActiveJoin = joinClauses.some(
+    (clause, index) =>
+      index > 0 && (clause.type === `inner` || clause.type === `right`),
   )
 
   // The loop owns the source bindings and compiler context for each join.
@@ -454,6 +623,7 @@ export function processJoins(
     if (canProbeDirectCollections) {
       if (
         joinClause.from.type === `collectionRef` &&
+        joinClause.from.sourceId !== orderedSourceId &&
         !lazySources.has(joinClause.from.sourceId) &&
         !sourceWhereClauses.has(joinClause.from.sourceId) &&
         joinedExpr.type === `ref` &&
@@ -480,27 +650,38 @@ export function processJoins(
         }
       }
 
-      const hasOrderedWindow =
-        (rawQuery.orderBy?.length ?? 0) > 0 || !!rawQuery.singleResult
+      const directFrom =
+        isFirstJoin && !hasLaterActiveJoin
+          ? resolveDirectCollectionFrom(localFrom, sourceWhereClauses)
+          : undefined
       if (
-        isFirstJoin &&
-        !hasOrderedWindow &&
-        localFrom.type === `collectionRef` &&
-        !sourceWhereClauses.has(localFrom.sourceId) &&
+        directFrom &&
+        directFrom.collectionRef.sourceId !== orderedSourceId &&
+        !lazySources.has(directFrom.collectionRef.sourceId) &&
         mainExpr.type === `ref` &&
         mainExpr.path.length >= 2
       ) {
+        const mainRowFilter = compileRowFilter(
+          directFrom.whereExpressions,
+          mainSource,
+        )
         backingA = createCollectionIndexBacking(
           mainCollection,
           mainSource,
           mainExpr.path.slice(1),
           compiledMainExpressions[0]!,
           valueIdentity,
+          mainRowFilter,
         )
       }
     }
 
-    if (!backingB && activeSource && !routeJoinedSource) {
+    if (
+      !backingB &&
+      !(activeSource === `joined` && backingA) &&
+      activeSource &&
+      !routeJoinedSource
+    ) {
       // If the lazy collection comes from a subquery that has a limit and/or an offset clause
       // then we need to deoptimize the join because we don't know which rows are in the result set
       // since we simply lookup matching keys in the index but the index contains all rows
